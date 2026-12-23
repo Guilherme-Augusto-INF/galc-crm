@@ -24,7 +24,11 @@ export function paraBase64(bytes) {
 }
 
 export function deBase64(texto) {
-  const binario = atob(texto);
+  // Tolerante a padding "=" perdido ao copiar/colar a env (ex.: hash colado
+  // sem o "=" final): completa o preenchimento antes de decodificar.
+  const limpo = String(texto).trim();
+  const preenchido = limpo + '='.repeat((4 - (limpo.length % 4)) % 4);
+  const binario = atob(preenchido);
   const bytes = new Uint8Array(binario.length);
   for (let i = 0; i < binario.length; i++) bytes[i] = binario.charCodeAt(i);
   return bytes;
@@ -72,7 +76,7 @@ export async function gerarHashSenha(senha, iteracoes = ITERACOES_PADRAO) {
 
 export async function verificarSenha(senha, hashArmazenado) {
   try {
-    const partes = String(hashArmazenado ?? '').split('$');
+    const partes = String(hashArmazenado ?? '').trim().split('$');
     if (partes.length !== 4 || partes[0] !== 'pbkdf2') return false;
     const iteracoes = Number.parseInt(partes[1], 10);
     if (!Number.isInteger(iteracoes) || iteracoes < 1_000 || iteracoes > 2_000_000) return false;

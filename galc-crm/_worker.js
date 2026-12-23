@@ -193,7 +193,9 @@ function paraBase64(bytes) {
   return btoa(binario);
 }
 function deBase64(texto) {
-  const binario = atob(texto);
+  const limpo = String(texto).trim();
+  const preenchido = limpo + "=".repeat((4 - limpo.length % 4) % 4);
+  const binario = atob(preenchido);
   const bytes = new Uint8Array(binario.length);
   for (let i = 0;i < binario.length; i++)
     bytes[i] = binario.charCodeAt(i);
@@ -224,7 +226,7 @@ async function derivarSenha(senha, salt, iteracoes) {
 }
 async function verificarSenha(senha, hashArmazenado) {
   try {
-    const partes = String(hashArmazenado ?? "").split("$");
+    const partes = String(hashArmazenado ?? "").trim().split("$");
     if (partes.length !== 4 || partes[0] !== "pbkdf2")
       return false;
     const iteracoes = Number.parseInt(partes[1], 10);
