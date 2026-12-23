@@ -144,11 +144,13 @@ WHATSAPP_VERIFY_TOKEN=${verifyToken}
 --------------------------------------------------------------------
 Onde colar (produção):
   1. Abra o painel da Cloudflare > Workers & Pages > galc-crm.
-  2. Settings > Environment variables > Production > Add variable.
-  3. Cadastre OWNER_EMAIL (seu e-mail) e os três valores acima.
-  4. Marque "Encrypt" em OWNER_PASSWORD_HASH, SESSION_SECRET e
-     WHATSAPP_VERIFY_TOKEN.
-  5. Salve e faça um novo deploy para as variáveis valerem.
+  2. Settings > Variables and secrets > Production > Add.
+  3. Cadastre OWNER_EMAIL (seu e-mail, tipo Text) e os três valores acima.
+  4. Use o tipo "Secret" em OWNER_PASSWORD_HASH, SESSION_SECRET e
+     WHATSAPP_VERIFY_TOKEN. Copie só o valor depois do "=", inteiro,
+     sem quebra de linha no meio.
+  5. Salve e faça um novo deploy para as variáveis valerem (segredo
+     cadastrado depois do deploy só entra no próximo).
 
 Atenção:
   - Guarde a SENHA num gerenciador de senhas: só o hash existe no servidor,
