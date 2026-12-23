@@ -147,13 +147,16 @@ Duas formas de publicar; a primeira é a recomendada para o dia a dia.
 
 ## 5. Variáveis de ambiente e segredos
 
-Onde cadastrar: **Cloudflare Pages → galc-crm → Settings → Environment
-variables → Production**. Nos segredos, marque **Encrypt**.
+Onde cadastrar: **Cloudflare Pages → galc-crm → Settings → Variables and
+secrets → Production** (painel novo; era "Environment variables").
+Tipo **Text** nos valores públicos e **Secret** nos segredos. Variável
+cadastrada só vale no **próximo deploy** — depois de cadastrar, redeploye
+(Retry deployment ou um commit novo) e só então teste.
 
 | Variável | O que é | Onde pegar / como gerar |
 |---|---|---|
 | `SUPABASE_URL` | Endereço do projeto Supabase (não é segredo; já está no `wrangler.toml`) | Supabase → projeto `galc-crm` → Settings → API → Project URL |
-| `SUPABASE_SERVICE_ROLE_KEY` | **Segredo máximo.** Chave que ignora o RLS e lê/escreve o banco inteiro | Supabase → Settings → API → `service_role`. Só no servidor; **nunca** no frontend, no Git ou em print |
+| `SUPABASE_SERVICE_ROLE_KEY` | **Segredo máximo.** Chave que ignora o RLS e lê/escreve o banco inteiro | Supabase → Settings → API Keys → **Secret keys** → `default` (`sb_secret_...`; a Publishable NÃO serve). O backend aceita também a legada `service_role`. Só no servidor; **nunca** no frontend, no Git ou em print |
 | `OWNER_EMAIL` | E-mail de login do dono (único usuário) | Você define |
 | `OWNER_PASSWORD_HASH` | Hash da senha do dono: `pbkdf2$iteracoes$saltB64$hashB64` | `bun scripts/gerar-credenciais.mjs` (abaixo) |
 | `SESSION_SECRET` | Assina o cookie de sessão (HMAC). Trocar derruba as sessões abertas | Mesmo script (32 bytes aleatórios em hex) |
