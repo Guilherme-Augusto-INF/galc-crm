@@ -1,0 +1,16 @@
+# Galc CRM — Cloudflare Pages
+# Frontend estático na raiz do projeto + Pages Functions em functions/api/.
+# Segredos NÃO vão neste arquivo: cadastre em
+# Cloudflare Pages > galc-crm > Settings > Environment variables (Production),
+# marcando "Encrypt" nos valores sensíveis. Ver .env.example e README.md.
+
+name = "galc-crm"
+pages_build_output_dir = "."
+compatibility_date = "2026-12-01"
+compatibility_flags = ["nodejs_compat"]
+
+# Variáveis NÃO secretas (podem ficar versionadas).
+# SUPABASE_URL é pública por natureza (a proteção é a chave + RLS travado);
+# a SUPABASE_SERVICE_ROLE_KEY, essa sim, é segredo e só entra pelo painel.
+[vars]
+SUPABASE_URL = "https://cnibnodcgccgecokruku.supabase.co"
