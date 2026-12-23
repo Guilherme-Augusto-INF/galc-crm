@@ -54,6 +54,32 @@ async function gerarHashSenha(senha) {
   return `pbkdf2$${ITERACOES}$${paraB64(salt)}$${paraB64(new Uint8Array(bits))}`;
 }
 
+/** Confere a senha contra o hash gerado, igual ao backend (auth.js). */
+async function verificarSenha(senha, hashArmazenado) {
+  const partes = String(hashArmazenado).trim().split("$");
+  if (partes.length !== 4 || partes[0] !== "pbkdf2") return false;
+  const deB64 = (texto) => {
+    const limpo = texto.trim();
+    const preenchido = limpo + "=".repeat((4 - (limpo.length % 4)) % 4);
+    return Uint8Array.from(atob(preenchido), (c) => c.charCodeAt(0));
+  };
+  const salt = deB64(partes[2]);
+  const esperado = deB64(partes[3]);
+  const chave = await crypto.subtle.importKey("raw", enc.encode(senha), "PBKDF2", false, [
+    "deriveBits",
+  ]);
+  const bits = await crypto.subtle.deriveBits(
+    { name: "PBKDF2", hash: "SHA-256", salt, iterations: Number.parseInt(partes[1], 10) },
+    chave,
+    TAMANHO_HASH * 8,
+  );
+  const calculado = new Uint8Array(bits);
+  if (calculado.length !== esperado.length) return false;
+  let diferenca = 0;
+  for (let i = 0; i < calculado.length; i++) diferenca |= calculado[i] ^ esperado[i];
+  return diferenca === 0;
+}
+
 /** Lê uma linha do terminal sem ecoar os caracteres (prompt oculto). */
 function lerSenhaOculta(rotulo) {
   return new Promise((resolve, reject) => {
@@ -126,12 +152,21 @@ async function main() {
   }
 
   const hash = await gerarHashSenha(senha);
+  // Autoconferência: o hash gerado TEM que aceitar a senha digitada,
+  // pelo mesmo caminho que o backend usa. Se não aceitar, nada é impresso.
+  if (!(await verificarSenha(senha, hash))) {
+    console.error("Erro interno: o hash gerado não confere com a senha. Rode de novo.");
+    process.exit(1);
+  }
   const sessionSecret = paraHex(aleatorio(32));
   const verifyToken = paraHex(aleatorio(24));
 
   console.log(`
 ====================================================================
 Credenciais geradas — copie agora (elas não ficam salvas em arquivo)
+Hash conferido contra a senha digitada (${senha.length} caracteres).
+O valor do hash tem ${hash.length} caracteres e termina com "=" —
+copie ele INTEIRO, incluindo o "=" final.
 ====================================================================
 
 OWNER_PASSWORD_HASH=${hash}
