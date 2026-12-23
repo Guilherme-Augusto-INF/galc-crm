@@ -197,12 +197,31 @@ function renderLogin(aviso) {
           <label class="field">Senha
             <input type="password" name="password" required autocomplete="current-password" placeholder="Sua senha"></label>
           <button type="submit" class="btn btn-primary" style="width:100%;padding:12px">Entrar</button>
+          <button type="button" class="btn btn-ghost btn-sm" data-esqueci-senha>Esqueci minha senha</button>
         </form>
         <p class="login-foot">Acesso restrito à equipe Galc Sites.</p>
       </div>
     </div>`;
   const form = app.querySelector('[data-login]');
   form.querySelector('[name=email]').focus();
+  form.querySelector('[data-esqueci-senha]').addEventListener('click', async (e) => {
+    const email = form.email.value.trim();
+    if (!email || !form.email.checkValidity()) {
+      toast('Informe seu e-mail no campo acima para receber o link de recuperação.', 'error');
+      form.email.focus();
+      return;
+    }
+    const btn = e.currentTarget;
+    btn.disabled = true;
+    try {
+      const resp = await api.post('/api/auth/recuperar', { email });
+      toast(resp?.mensagem || 'Se o e-mail estiver cadastrado, você receberá um link para redefinir a senha.', 'success');
+    } catch (err) {
+      toastError(err, 'Não foi possível pedir a recuperação agora.');
+    } finally {
+      btn.disabled = false;
+    }
+  });
   form.addEventListener('submit', async (e) => {
     e.preventDefault();
     if (!form.checkValidity()) { form.reportValidity(); return; }
@@ -243,7 +262,7 @@ function renderBootError(err) {
       <h1>${pending ? 'Configuração pendente' : 'Servidor indisponível'}</h1>
       <p class="sub">${esc(err?.message || 'A API do Galc CRM não respondeu.')}</p>
       <p style="color:var(--muted);font-size:13.5px;margin-bottom:20px">${pending
-        ? 'O backend respondeu que faltam variáveis de ambiente (banco de dados e/ou segredo de sessão). Configure no Cloudflare Pages e recarregue.'
+        ? 'O backend respondeu que faltam variáveis de ambiente (banco de dados e/ou autenticação). Configure no Cloudflare Pages e recarregue.'
         : 'Verifique se o deploy das funções /api está no ar e tente de novo.'}</p>
       <button type="button" class="btn btn-primary" data-retry-boot style="width:100%;padding:12px">${icon('refresh')} Tentar de novo</button>
     </div></div>`;

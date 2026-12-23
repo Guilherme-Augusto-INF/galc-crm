@@ -1,6 +1,10 @@
+# connect-src libera o host do Supabase só porque a página
+# redefinir-senha.html troca a senha direto no Supabase Auth (PUT
+# /auth/v1/user com o token do link de recuperação). O resto do CRM só
+# fala com a própria origem (/api).
 /*
   X-Content-Type-Options: nosniff
   X-Frame-Options: DENY
   Referrer-Policy: no-referrer
   Permissions-Policy: camera=(), microphone=(), geolocation=()
-  Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; font-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'
+  Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' https://cnibnodcgccgecokruku.supabase.co; font-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'

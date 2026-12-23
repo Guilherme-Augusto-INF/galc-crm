@@ -1,26 +1,30 @@
 // Galc CRM — API única (Cloudflare Pages Function).
 //
 // Todas as rotas /api/* passam por aqui. Acesso ao banco só via service role
-// (functions/_lib/supabase.js); o navegador nunca vê chave nenhuma.
-// Autenticação: cookie de sessão assinado (functions/_lib/auth.js), usuário
-// único definido pelas envs OWNER_EMAIL + OWNER_PASSWORD_HASH.
+// (functions/_lib/supabase.js); a chave poderosa nunca vai ao navegador.
+// Autenticação: Supabase Auth com proxy no backend (functions/_lib/auth.js):
+// os tokens ficam em cookies HttpOnly e só o OWNER_EMAIL entra.
 //
 // Rotas públicas (sem sessão): POST /api/auth/login, POST /api/auth/logout
-// (só limpa o cookie) e GET/POST /api/whatsapp/webhook (a Meta chama; a
-// verificação do webhook é responsabilidade de _lib/whatsapp.js).
+// (revoga/limpa os cookies), POST /api/auth/recuperar (resposta genérica),
+// GET /api/auth/config (URL + chave pública, p/ a página de redefinir senha)
+// e GET/POST /api/whatsapp/webhook (a Meta chama; a verificação do webhook
+// é responsabilidade de _lib/whatsapp.js).
 //
-// Envs necessárias: SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, OWNER_EMAIL,
-// OWNER_PASSWORD_HASH, SESSION_SECRET (+ as do WhatsApp, ver whatsapp.js).
+// Envs necessárias: SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY,
+// SUPABASE_PUBLISHABLE_KEY, OWNER_EMAIL (+ as do WhatsApp, ver whatsapp.js).
 // Faltando env → 503 { erro: 'configuracao_pendente' } sem vazar valor.
 
 import { criarCliente, ErroSupabase } from '../_lib/supabase.js';
 import {
-  verificarSenha,
-  criarSessao,
-  verificarSessao,
-  montarCookieSessao,
-  limparCookieSessao,
-  lerCookie,
+  autenticar,
+  entrarComSenha,
+  sair,
+  pedirRecuperacao,
+  lerCookies,
+  montarCookiesSessao,
+  limparCookiesSessao,
+  ehDono,
 } from '../_lib/auth.js';
 import { json, erro, ErroHttp, lerJson, paginacao, ipDoPedido, HEADERS_SEGURANCA } from '../_lib/http.js';
 import { validarCampos, exigirUuid, ehUuid, ehEmail, limparTermoBusca, normalizarTelefone } from '../_lib/validacao.js';
@@ -246,9 +250,8 @@ const CHAVES_CONFIGURACAO = ['perfil', 'preferencias', 'precos_base', 'ia'];
 const ENVS_OBRIGATORIAS = [
   'SUPABASE_URL',
   'SUPABASE_SERVICE_ROLE_KEY',
+  'SUPABASE_PUBLISHABLE_KEY',
   'OWNER_EMAIL',
-  'OWNER_PASSWORD_HASH',
-  'SESSION_SECRET',
 ];
 
 // ---------------------------------------------------------------------------
@@ -906,11 +909,12 @@ async function login(request, env, db) {
     });
   }
 
-  // Verifica a senha sempre (mesmo com e-mail errado) para não vazar por
-  // tempo de resposta se o e-mail existe.
-  const emailConfere = email === String(env.OWNER_EMAIL).trim().toLowerCase();
-  const senhaConfere = await verificarSenha(senha, env.OWNER_PASSWORD_HASH);
-  const sucesso = emailConfere && senhaConfere;
+  // Quem confere a senha é o Supabase Auth. Sessão de outro usuário que
+  // não o dono é revogada e tratada como falha (resposta genérica, sem
+  // vazar se o e-mail existe).
+  const sessao = await entrarComSenha(env, email, senha);
+  const sucesso = Boolean(sessao) && ehDono(env, sessao.user?.email);
+  if (sessao && !sucesso) await sair(env, sessao.access_token);
 
   try {
     await db.insert('login_tentativas', { email, ip, sucesso });
@@ -922,16 +926,46 @@ async function login(request, env, db) {
     return erro(401, 'credenciais_invalidas', 'E-mail ou senha incorretos.');
   }
 
-  const token = await criarSessao(email, env.SESSION_SECRET);
   await registrarAudit(db, { acao: 'login', entidade: 'auth', autor: email, ip });
-  return json({ ok: true, email }, 200, { 'Set-Cookie': montarCookieSessao(token) });
+  const resposta = json({ ok: true, email });
+  for (const cookie of montarCookiesSessao(sessao)) {
+    resposta.headers.append('Set-Cookie', cookie);
+  }
+  return resposta;
+}
+
+// Recuperação de senha: resposta SEMPRE genérica (não vaza se o e-mail
+// existe). Só pede o e-mail ao Supabase se for o do dono. O limite de
+// envios é do próprio Supabase Auth.
+async function recuperarSenha(request, env) {
+  const corpo = await lerJson(request, 16 * 1024);
+  const email = String(corpo.email ?? '').trim().toLowerCase();
+  if (ehEmail(email) && ehDono(env, email)) {
+    const origem = new URL(request.url).origin;
+    await pedirRecuperacao(env, email, `${origem}/redefinir-senha.html`);
+  }
+  return json({
+    ok: true,
+    mensagem: 'Se o e-mail estiver cadastrado, você receberá um link para redefinir a senha.',
+  });
 }
 
 // ---------------------------------------------------------------------------
 // Roteador principal
 // ---------------------------------------------------------------------------
 
+// estado.cookies: Set-Cookie novos gerados no caminho (refresh da sessão);
+// o onRequest anexa todos na resposta final, seja ela qual for.
 export async function onRequest(context) {
+  const estado = { cookies: [] };
+  const resposta = await despachar(context, estado);
+  for (const cookie of estado.cookies) {
+    resposta.headers.append('Set-Cookie', cookie);
+  }
+  return resposta;
+}
+
+async function despachar(context, estado) {
   const { request, env } = context;
   const url = new URL(request.url);
   const metodo = request.method.toUpperCase();
@@ -954,9 +988,30 @@ export async function onRequest(context) {
       return resposta instanceof Response ? resposta : json(resposta);
     }
 
-    // Logout só limpa o cookie: funciona mesmo com a sessão já expirada.
+    // Logout revoga a sessão no Supabase (best-effort) e limpa os cookies:
+    // funciona mesmo com a sessão já expirada ou ausente.
     if (partes.join('/') === 'auth/logout' && metodo === 'POST') {
-      return json({ ok: true }, 200, { 'Set-Cookie': limparCookieSessao() });
+      const { access } = lerCookies(request);
+      if (access && !envsFaltando(env, ['SUPABASE_URL', 'SUPABASE_PUBLISHABLE_KEY']).length) {
+        await sair(env, access);
+      }
+      const resposta = json({ ok: true });
+      for (const cookie of limparCookiesSessao()) {
+        resposta.headers.append('Set-Cookie', cookie);
+      }
+      return resposta;
+    }
+
+    // Config pública para a página de redefinir senha falar com o Auth.
+    // A publishable key é pública por desenho (o banco está com RLS travado
+    // e o cadastro público desligado); a service key nunca sai daqui.
+    if (partes.join('/') === 'auth/config' && metodo === 'GET') {
+      const faltandoConfig = envsFaltando(env, ['SUPABASE_URL', 'SUPABASE_PUBLISHABLE_KEY']);
+      if (faltandoConfig.length > 0) return respostaConfigPendente(faltandoConfig);
+      return json({
+        supabaseUrl: String(env.SUPABASE_URL).replace(/\/+$/, ''),
+        publishableKey: env.SUPABASE_PUBLISHABLE_KEY,
+      });
     }
 
     const faltando = envsFaltando(env);
@@ -969,9 +1024,16 @@ export async function onRequest(context) {
       return await login(request, env, db);
     }
 
-    // Daqui para baixo, tudo exige sessão válida.
-    const sessao = await verificarSessao(lerCookie(request), env.SESSION_SECRET);
+    if (partes.join('/') === 'auth/recuperar') {
+      if (metodo !== 'POST') return erro(405, 'metodo_nao_permitido', 'Método não permitido nesta rota.');
+      return await recuperarSenha(request, env);
+    }
+
+    // Daqui para baixo, tudo exige sessão válida do dono. Se o access
+    // expirou e o refresh renovou, os cookies novos vão na resposta.
+    const sessao = await autenticar(request, env);
     if (!sessao) return erro(401, 'nao_autenticado', 'Sessão expirada ou ausente. Faça login novamente.');
+    estado.cookies = sessao.cookies;
     const ctx = { email: sessao.email, ip };
 
     if (partes.join('/') === 'auth/me' && metodo === 'GET') {

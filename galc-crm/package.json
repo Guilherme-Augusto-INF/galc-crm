@@ -1,1 +1,14 @@
-{"description":"Galc CRM privado — Cloudflare Pages (frontend estático + Pages Functions) + Supabase Postgres.","engines":{"bun":">=1.0.0"},"name":"galc-crm","private":true,"scripts":{"dev":"bunx wrangler pages dev .","hash":"bun scripts/gerar-credenciais.mjs","test":"bun test tests/"},"type":"module","version":"1.0.0"}
+{
+  "description": "Galc CRM privado — Cloudflare Pages (frontend estático + Pages Functions) + Supabase Postgres.",
+  "engines": {
+    "bun": ">=1.0.0"
+  },
+  "name": "galc-crm",
+  "private": true,
+  "scripts": {
+    "dev": "bunx wrangler pages dev .",
+    "test": "bun test tests/"
+  },
+  "type": "module",
+  "version": "1.0.0"
+}

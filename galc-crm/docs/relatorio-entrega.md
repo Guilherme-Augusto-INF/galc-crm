@@ -4,6 +4,12 @@ Sistema real construído e testado. **Não publicado**: deploy, credenciais e
 publicação dependem do Guilherme (aprovação antes de publicar/enviar/gastar).
 Nenhum cliente foi contatado, nenhuma mensagem enviada, nenhum gasto feito.
 
+> **Atualização (23/12/2026):** o login migrou do hash PBKDF2 próprio para
+> **Supabase Auth** (proxy no backend, tokens em cookies HttpOnly
+> `galc_access`/`galc_refresh`, recuperação de senha por e-mail). As menções
+> a hash/segredo de sessão abaixo são o registro histórico da entrega; o
+> estado atual está no README (§5 e §9).
+
 ## 1. Arquitetura final
 
 ```
@@ -32,9 +38,9 @@ Pages + Pages Functions cumprem "Pages + Workers" sem dois deploys e sem CORS.
 
 ## 3. Funcionalidades implementadas
 
-- **Auth privada**: sem cadastro público; `OWNER_EMAIL` +
-  `OWNER_PASSWORD_HASH` (PBKDF2-SHA256, 210 mil iterações) + `SESSION_SECRET`;
-  cookie HMAC HttpOnly/Secure/SameSite=Lax (7 dias); rate-limit de login
+- **Auth privada**: sem cadastro público; **Supabase Auth** com proxy no
+  backend (só o `OWNER_EMAIL` passa), tokens em cookies
+  HttpOnly/Secure/SameSite=Lax; rate-limit de login
   persistido (>5 falhas/15 min por e-mail+IP → 429); toda rota `/api/*` exige
   sessão no servidor, exceto login e webhook verificado.
 - **Dashboard**: KPIs reais do banco (leads, novos 7d, negócios abertos/
@@ -102,7 +108,7 @@ Pages + Pages Functions cumprem "Pages + Workers" sem dois deploys e sem CORS.
   public/anon/authenticated, GRANT só `service_role`. Advisor de segurança do
   Supabase: apenas o INFO esperado `rls_enabled_no_policy` (trava intencional).
 - Service key, DATABASE_URL e token Meta nunca vão ao frontend nem ao zip.
-- Senha só como hash PBKDF2; sessão HMAC com expiração; rate-limit persistido.
+- Senha só no Supabase Auth; sessão em cookies HttpOnly; rate-limit persistido.
 - Validação whitelist de campos/tipos/limites, UUIDs validados, erros JSON
   sem stack/segredo, escape HTML em todo dado renderizado (XSS), CSP e
   headers em `_headers`, `noindex`.
@@ -127,11 +133,12 @@ etc.), constraints, FKs, índices e triggers de `atualizado_em`.
 ## 8. Variáveis de ambiente (servidor, Cloudflare)
 
 Obrigatórias: `SUPABASE_URL` (já no `wrangler.toml`, não é segredo),
-`SUPABASE_SERVICE_ROLE_KEY`, `OWNER_EMAIL`, `OWNER_PASSWORD_HASH`,
-`SESSION_SECRET`. WhatsApp (quando conectar): `WHATSAPP_TOKEN`,
+`SUPABASE_SERVICE_ROLE_KEY`, `SUPABASE_PUBLISHABLE_KEY` (pública),
+`OWNER_EMAIL`. WhatsApp (quando conectar): `WHATSAPP_TOKEN`,
 `WHATSAPP_PHONE_NUMBER_ID`, `WHATSAPP_VERIFY_TOKEN`, `WHATSAPP_APP_SECRET`.
-Modelo comentado em `.env.example`. Gere hash/segredo com
-`bun scripts/gerar-credenciais.mjs` (a senha nunca sai do computador dele).
+Modelo comentado em `.env.example`. O usuário do dono é criado no Supabase
+(Authentication → Users → Add user, Auto Confirm), com cadastro público
+desligado — passo a passo no README §5.
 
 ## 9. Supabase
 
@@ -148,10 +155,10 @@ Encrypt nos segredos). Domínio personalizado é opcional.
 
 ## 11. Deploy (passo a passo resumido; detalhe no README)
 
-1. Rodar `bun scripts/gerar-credenciais.mjs` e guardar os valores.
+1. Criar o usuário do dono no Supabase Auth e desligar o cadastro público (README §5).
 2. Cloudflare → Workers & Pages → Create → Pages → Upload assets (zip) ou Git.
 3. Cadastrar as variáveis da seção 8 e redeployar.
-4. Abrir a URL, logar com `OWNER_EMAIL` + senha escolhida.
+4. Abrir a URL, logar com `OWNER_EMAIL` + senha do Supabase Auth.
 5. WhatsApp: seguir `docs/whatsapp-meta.md` e cadastrar as 4 variáveis.
 
 ## 12. URL de produção

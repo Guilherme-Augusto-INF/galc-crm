@@ -181,115 +181,6 @@ function criarCliente(env, fetchImpl = fetch) {
   };
 }
 
-// functions/_lib/auth.js
-var NOME_COOKIE_SESSAO = "galc_sessao";
-var DURACAO_SESSAO_SEGUNDOS = 7 * 24 * 60 * 60;
-var codificador = new TextEncoder;
-var decodificador = new TextDecoder;
-function paraBase64(bytes) {
-  let binario = "";
-  for (const b of bytes)
-    binario += String.fromCharCode(b);
-  return btoa(binario);
-}
-function deBase64(texto) {
-  const limpo = String(texto).trim();
-  const preenchido = limpo + "=".repeat((4 - limpo.length % 4) % 4);
-  const binario = atob(preenchido);
-  const bytes = new Uint8Array(binario.length);
-  for (let i = 0;i < binario.length; i++)
-    bytes[i] = binario.charCodeAt(i);
-  return bytes;
-}
-function paraBase64Url(bytes) {
-  return paraBase64(bytes).replaceAll("+", "-").replaceAll("/", "_").replaceAll("=", "");
-}
-function deBase64Url(texto) {
-  const base64 = texto.replaceAll("-", "+").replaceAll("_", "/");
-  const preenchido = base64 + "=".repeat((4 - base64.length % 4) % 4);
-  return deBase64(preenchido);
-}
-function iguaisEmTempoConstante(a, b) {
-  if (a.length !== b.length)
-    return false;
-  let diferenca = 0;
-  for (let i = 0;i < a.length; i++)
-    diferenca |= a[i] ^ b[i];
-  return diferenca === 0;
-}
-async function derivarSenha(senha, salt, iteracoes) {
-  const chave = await crypto.subtle.importKey("raw", codificador.encode(senha), "PBKDF2", false, [
-    "deriveBits"
-  ]);
-  const bits = await crypto.subtle.deriveBits({ name: "PBKDF2", hash: "SHA-256", salt, iterations: iteracoes }, chave, 256);
-  return new Uint8Array(bits);
-}
-async function verificarSenha(senha, hashArmazenado) {
-  try {
-    const partes = String(hashArmazenado ?? "").trim().split("$");
-    if (partes.length !== 4 || partes[0] !== "pbkdf2")
-      return false;
-    const iteracoes = Number.parseInt(partes[1], 10);
-    if (!Number.isInteger(iteracoes) || iteracoes < 1000 || iteracoes > 2000000)
-      return false;
-    const salt = deBase64(partes[2]);
-    const esperado = deBase64(partes[3]);
-    const calculado = await derivarSenha(String(senha ?? ""), salt, iteracoes);
-    return iguaisEmTempoConstante(calculado, esperado);
-  } catch {
-    return false;
-  }
-}
-async function assinar(segredo, mensagem) {
-  const chave = await crypto.subtle.importKey("raw", codificador.encode(segredo), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
-  const assinatura = await crypto.subtle.sign("HMAC", chave, codificador.encode(mensagem));
-  return new Uint8Array(assinatura);
-}
-async function criarSessao(email, segredo, duracaoSegundos = DURACAO_SESSAO_SEGUNDOS) {
-  const payload = {
-    sub: email,
-    exp: Math.floor(Date.now() / 1000) + duracaoSegundos
-  };
-  const corpo = paraBase64Url(codificador.encode(JSON.stringify(payload)));
-  const assinatura = paraBase64Url(await assinar(segredo, corpo));
-  return `${corpo}.${assinatura}`;
-}
-async function verificarSessao(token, segredo) {
-  try {
-    if (!token || !segredo)
-      return null;
-    const [corpo, assinatura] = String(token).split(".");
-    if (!corpo || !assinatura)
-      return null;
-    const esperada = await assinar(segredo, corpo);
-    if (!iguaisEmTempoConstante(deBase64Url(assinatura), esperada))
-      return null;
-    const payload = JSON.parse(decodificador.decode(deBase64Url(corpo)));
-    if (!payload?.sub || typeof payload.exp !== "number")
-      return null;
-    if (payload.exp < Math.floor(Date.now() / 1000))
-      return null;
-    return { email: payload.sub };
-  } catch {
-    return null;
-  }
-}
-function montarCookieSessao(token, duracaoSegundos = DURACAO_SESSAO_SEGUNDOS) {
-  return `${NOME_COOKIE_SESSAO}=${token}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=${duracaoSegundos}`;
-}
-function limparCookieSessao() {
-  return `${NOME_COOKIE_SESSAO}=; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=0`;
-}
-function lerCookie(request, nome = NOME_COOKIE_SESSAO) {
-  const cabecalho = request.headers.get("cookie") ?? "";
-  for (const parte of cabecalho.split(";")) {
-    const [chave, ...resto] = parte.trim().split("=");
-    if (chave === nome)
-      return resto.join("=") || null;
-  }
-  return null;
-}
-
 // functions/_lib/http.js
 var HEADERS_SEGURANCA = {
   "X-Content-Type-Options": "nosniff",
@@ -346,6 +237,150 @@ function paginacao(url, limitePadrao = 25) {
 }
 function ipDoPedido(request) {
   return request.headers.get("cf-connecting-ip") ?? request.headers.get("x-forwarded-for")?.split(",")[0]?.trim() ?? "desconhecido";
+}
+
+// functions/_lib/auth.js
+var NOME_COOKIE_ACCESS = "galc_access";
+var NOME_COOKIE_REFRESH = "galc_refresh";
+var NOME_COOKIE_ANTIGO = "galc_sessao";
+var DURACAO_REFRESH_SEGUNDOS = 30 * 24 * 60 * 60;
+var TETO_ACCESS_SEGUNDOS = 3600;
+function baseAuth(env) {
+  return String(env?.SUPABASE_URL ?? "").replace(/\/+$/, "");
+}
+function headersAuth(env, extras = {}) {
+  return {
+    apikey: env?.SUPABASE_PUBLISHABLE_KEY ?? "",
+    "Content-Type": "application/json",
+    ...extras
+  };
+}
+function erroAuthIndisponivel() {
+  return new ErroHttp(502, "auth_indisponivel", "O serviço de autenticação não respondeu. Tente de novo em instantes.");
+}
+function emailDoDono(env) {
+  return String(env?.OWNER_EMAIL ?? "").trim().toLowerCase();
+}
+function ehDono(env, email) {
+  const dono = emailDoDono(env);
+  return dono !== "" && String(email ?? "").trim().toLowerCase() === dono;
+}
+function lerCookies(request) {
+  const cabecalho = request.headers.get("cookie") ?? "";
+  const cookies = {};
+  for (const parte of cabecalho.split(";")) {
+    const [chave, ...resto] = parte.trim().split("=");
+    if (chave)
+      cookies[chave] = resto.join("=") || null;
+  }
+  return {
+    access: cookies[NOME_COOKIE_ACCESS] ?? null,
+    refresh: cookies[NOME_COOKIE_REFRESH] ?? null
+  };
+}
+function cookie(nome, valor, maxAge) {
+  return `${nome}=${valor}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=${maxAge}`;
+}
+function montarCookiesSessao(sessao) {
+  const expiresIn = Number(sessao?.expires_in);
+  const maxAgeAccess = Number.isFinite(expiresIn) && expiresIn > 0 ? Math.min(Math.floor(expiresIn), TETO_ACCESS_SEGUNDOS) : TETO_ACCESS_SEGUNDOS;
+  return [
+    cookie(NOME_COOKIE_ACCESS, sessao.access_token, maxAgeAccess),
+    cookie(NOME_COOKIE_REFRESH, sessao.refresh_token, DURACAO_REFRESH_SEGUNDOS)
+  ];
+}
+function limparCookiesSessao() {
+  return [
+    cookie(NOME_COOKIE_ACCESS, "", 0),
+    cookie(NOME_COOKIE_REFRESH, "", 0),
+    cookie(NOME_COOKIE_ANTIGO, "", 0)
+  ];
+}
+async function pedirToken(env, grantType, corpo, fetchFn) {
+  let resposta;
+  try {
+    resposta = await fetchFn(`${baseAuth(env)}/auth/v1/token?grant_type=${grantType}`, {
+      method: "POST",
+      headers: headersAuth(env),
+      body: JSON.stringify(corpo)
+    });
+  } catch {
+    throw erroAuthIndisponivel();
+  }
+  if (resposta.status >= 500)
+    throw erroAuthIndisponivel();
+  if (!resposta.ok)
+    return null;
+  const sessao = await resposta.json().catch(() => null);
+  if (!sessao?.access_token || !sessao?.refresh_token)
+    throw erroAuthIndisponivel();
+  return sessao;
+}
+async function entrarComSenha(env, email, senha, fetchFn = fetch) {
+  return pedirToken(env, "password", { email, password: senha }, fetchFn);
+}
+async function renovarSessao(env, refreshToken, fetchFn = fetch) {
+  return pedirToken(env, "refresh_token", { refresh_token: refreshToken }, fetchFn);
+}
+async function usuarioDoToken(env, accessToken, fetchFn = fetch) {
+  let resposta;
+  try {
+    resposta = await fetchFn(`${baseAuth(env)}/auth/v1/user`, {
+      method: "GET",
+      headers: headersAuth(env, { Authorization: `Bearer ${accessToken}` })
+    });
+  } catch {
+    throw erroAuthIndisponivel();
+  }
+  if (resposta.status >= 500)
+    throw erroAuthIndisponivel();
+  if (!resposta.ok)
+    return null;
+  return resposta.json().catch(() => null);
+}
+async function sair(env, accessToken, fetchFn = fetch) {
+  if (!accessToken)
+    return;
+  try {
+    await fetchFn(`${baseAuth(env)}/auth/v1/logout`, {
+      method: "POST",
+      headers: headersAuth(env, { Authorization: `Bearer ${accessToken}` })
+    });
+  } catch {}
+}
+async function pedirRecuperacao(env, email, redirectTo, fetchFn = fetch) {
+  let resposta;
+  try {
+    resposta = await fetchFn(`${baseAuth(env)}/auth/v1/recover?redirect_to=${encodeURIComponent(redirectTo)}`, {
+      method: "POST",
+      headers: headersAuth(env),
+      body: JSON.stringify({ email })
+    });
+  } catch {
+    throw erroAuthIndisponivel();
+  }
+  if (resposta.status >= 500)
+    throw erroAuthIndisponivel();
+  return true;
+}
+async function autenticar(request, env, fetchFn = fetch) {
+  const { access, refresh } = lerCookies(request);
+  if (access) {
+    const usuario = await usuarioDoToken(env, access, fetchFn);
+    if (usuario && ehDono(env, usuario.email)) {
+      return { email: emailDoDono(env), cookies: [] };
+    }
+  }
+  if (refresh) {
+    const sessao = await renovarSessao(env, refresh, fetchFn);
+    if (sessao) {
+      if (ehDono(env, sessao.user?.email)) {
+        return { email: emailDoDono(env), cookies: montarCookiesSessao(sessao) };
+      }
+      await sair(env, sessao.access_token, fetchFn);
+    }
+  }
+  return null;
 }
 
 // functions/_lib/validacao.js
@@ -1437,9 +1472,8 @@ var CHAVES_CONFIGURACAO = ["perfil", "preferencias", "precos_base", "ia"];
 var ENVS_OBRIGATORIAS = [
   "SUPABASE_URL",
   "SUPABASE_SERVICE_ROLE_KEY",
-  "OWNER_EMAIL",
-  "OWNER_PASSWORD_HASH",
-  "SESSION_SECRET"
+  "SUPABASE_PUBLISHABLE_KEY",
+  "OWNER_EMAIL"
 ];
 function envsFaltando(env, nomes = ENVS_OBRIGATORIAS) {
   return nomes.filter((nome) => !env?.[nome] || String(env[nome]).trim() === "");
@@ -2009,20 +2043,44 @@ async function login(request, env, db) {
       "Retry-After": "900"
     });
   }
-  const emailConfere = email === String(env.OWNER_EMAIL).trim().toLowerCase();
-  const senhaConfere = await verificarSenha(senha, env.OWNER_PASSWORD_HASH);
-  const sucesso = emailConfere && senhaConfere;
+  const sessao = await entrarComSenha(env, email, senha);
+  const sucesso = Boolean(sessao) && ehDono(env, sessao.user?.email);
+  if (sessao && !sucesso)
+    await sair(env, sessao.access_token);
   try {
     await db.insert("login_tentativas", { email, ip, sucesso });
   } catch {}
   if (!sucesso) {
     return erro(401, "credenciais_invalidas", "E-mail ou senha incorretos.");
   }
-  const token = await criarSessao(email, env.SESSION_SECRET);
   await registrarAudit(db, { acao: "login", entidade: "auth", autor: email, ip });
-  return json({ ok: true, email }, 200, { "Set-Cookie": montarCookieSessao(token) });
+  const resposta = json({ ok: true, email });
+  for (const cookie of montarCookiesSessao(sessao)) {
+    resposta.headers.append("Set-Cookie", cookie);
+  }
+  return resposta;
+}
+async function recuperarSenha(request, env) {
+  const corpo = await lerJson(request, 16 * 1024);
+  const email = String(corpo.email ?? "").trim().toLowerCase();
+  if (ehEmail(email) && ehDono(env, email)) {
+    const origem = new URL(request.url).origin;
+    await pedirRecuperacao(env, email, `${origem}/redefinir-senha.html`);
+  }
+  return json({
+    ok: true,
+    mensagem: "Se o e-mail estiver cadastrado, você receberá um link para redefinir a senha."
+  });
 }
 async function onRequest(context) {
+  const estado = { cookies: [] };
+  const resposta = await despachar(context, estado);
+  for (const cookie of estado.cookies) {
+    resposta.headers.append("Set-Cookie", cookie);
+  }
+  return resposta;
+}
+async function despachar(context, estado) {
   const { request, env } = context;
   const url = new URL(request.url);
   const metodo = request.method.toUpperCase();
@@ -2039,7 +2097,24 @@ async function onRequest(context) {
       return resposta instanceof Response ? resposta : json(resposta);
     }
     if (partes.join("/") === "auth/logout" && metodo === "POST") {
-      return json({ ok: true }, 200, { "Set-Cookie": limparCookieSessao() });
+      const { access } = lerCookies(request);
+      if (access && !envsFaltando(env, ["SUPABASE_URL", "SUPABASE_PUBLISHABLE_KEY"]).length) {
+        await sair(env, access);
+      }
+      const resposta = json({ ok: true });
+      for (const cookie of limparCookiesSessao()) {
+        resposta.headers.append("Set-Cookie", cookie);
+      }
+      return resposta;
+    }
+    if (partes.join("/") === "auth/config" && metodo === "GET") {
+      const faltandoConfig = envsFaltando(env, ["SUPABASE_URL", "SUPABASE_PUBLISHABLE_KEY"]);
+      if (faltandoConfig.length > 0)
+        return respostaConfigPendente(faltandoConfig);
+      return json({
+        supabaseUrl: String(env.SUPABASE_URL).replace(/\/+$/, ""),
+        publishableKey: env.SUPABASE_PUBLISHABLE_KEY
+      });
     }
     const faltando = envsFaltando(env);
     if (faltando.length > 0)
@@ -2051,9 +2126,15 @@ async function onRequest(context) {
         return erro(405, "metodo_nao_permitido", "Método não permitido nesta rota.");
       return await login(request, env, db);
     }
-    const sessao = await verificarSessao(lerCookie(request), env.SESSION_SECRET);
+    if (partes.join("/") === "auth/recuperar") {
+      if (metodo !== "POST")
+        return erro(405, "metodo_nao_permitido", "Método não permitido nesta rota.");
+      return await recuperarSenha(request, env);
+    }
+    const sessao = await autenticar(request, env);
     if (!sessao)
       return erro(401, "nao_autenticado", "Sessão expirada ou ausente. Faça login novamente.");
+    estado.cookies = sessao.cookies;
     const ctx = { email: sessao.email, ip };
     if (partes.join("/") === "auth/me" && metodo === "GET") {
       return json({ email: sessao.email });

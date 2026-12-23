@@ -1,20 +1,19 @@
 // api-integracao.test.js — handler Pages Functions (functions/api/[[path]].js)
 // Sobe o handler em memória com env fake e fetch global mockado simulando o
-// PostgREST do Supabase (responde por URL/método, com header content-range).
+// PostgREST e o Auth do Supabase (responde por URL/método).
 // NENHUMA rede real: qualquer URL fora do mock recebe 404 de mentira.
 //
 // Rotas esperadas (docs/whatsapp-meta.md + frontend):
-//   POST /api/auth/login        { email, senha } -> 200 + Set-Cookie galc_sessao
+//   POST /api/auth/login        { email, password } -> 200 + cookies galc_access/galc_refresh
 //   GET  /api/dashboard         protegido (401 sem sessão)
 //   GET  /api/whatsapp/webhook  verificação da Meta (hub.challenge)
 // Se o login morar em outra rota, a descoberta abaixo tenta as variantes e
 // a divergência deve ser reportada ao coordenador.
-import { describe, test, expect, beforeAll, afterAll } from "bun:test";
+import { describe, test, expect, afterAll } from "bun:test";
 
 const EMAIL = "dono@galc.test";
 const SENHA = "frase-senha-de-teste-123";
 const VERIFY_TOKEN = "verify-token-de-teste";
-const enc = new TextEncoder();
 
 // --- Mock do PostgREST -------------------------------------------------------
 const chamadasFetch = [];
@@ -35,6 +34,44 @@ globalThis.fetch = async (url, opcoes = {}) => {
   // Só o Supabase fake é atendido; o resto é 404 sem sair para a rede.
   if (u.hostname !== "projeto-teste.supabase.co") {
     return respostaJson({ erro: "fetch mockado: host não permitido no teste" }, { status: 404 });
+  }
+
+  // Supabase Auth fake: só o dono com a senha certa entra; o token dele é
+  // "access-dono" e o refresh, "refresh-dono".
+  if (u.pathname.startsWith("/auth/v1/")) {
+    let corpoAuth = null;
+    try { corpoAuth = opcoes.body ? JSON.parse(opcoes.body) : null; } catch { corpoAuth = null; }
+    if (u.pathname === "/auth/v1/token" && u.searchParams.get("grant_type") === "password") {
+      if (corpoAuth?.email === EMAIL && corpoAuth?.password === SENHA) {
+        return respostaJson({
+          access_token: "access-dono",
+          refresh_token: "refresh-dono",
+          expires_in: 3600,
+          user: { email: EMAIL },
+        });
+      }
+      return respostaJson({ error: "invalid_grant" }, { status: 400 });
+    }
+    if (u.pathname === "/auth/v1/token" && u.searchParams.get("grant_type") === "refresh_token") {
+      if (corpoAuth?.refresh_token === "refresh-dono") {
+        return respostaJson({
+          access_token: "access-dono",
+          refresh_token: "refresh-dono",
+          expires_in: 3600,
+          user: { email: EMAIL },
+        });
+      }
+      return respostaJson({ error: "invalid_grant" }, { status: 401 });
+    }
+    if (u.pathname === "/auth/v1/user" && metodo === "GET") {
+      const auth = opcoes.headers?.Authorization ?? opcoes.headers?.authorization ?? "";
+      if (auth === "Bearer access-dono") return respostaJson({ email: EMAIL });
+      return respostaJson({ msg: "invalid token" }, { status: 401 });
+    }
+    if (u.pathname === "/auth/v1/logout" || u.pathname === "/auth/v1/recover") {
+      return respostaJson({});
+    }
+    return respostaJson({ erro: "auth não mockado" }, { status: 404 });
   }
 
   const caminho = u.pathname.replace(/^\/rest\/v1\//, "");
@@ -78,33 +115,16 @@ try {
 }
 const suite = handler ? describe : describe.skip;
 
-function paraB64(bytes) {
-  let bin = "";
-  for (const b of bytes) bin += String.fromCharCode(b);
-  return btoa(bin);
-}
-
-let env;
-beforeAll(async () => {
-  const salt = crypto.getRandomValues(new Uint8Array(16));
-  const chave = await crypto.subtle.importKey("raw", enc.encode(SENHA), "PBKDF2", false, ["deriveBits"]);
-  const bits = await crypto.subtle.deriveBits(
-    { name: "PBKDF2", hash: "SHA-256", salt, iterations: 210000 },
-    chave,
-    256,
-  );
-  env = {
-    SUPABASE_URL: "https://projeto-teste.supabase.co",
-    SUPABASE_SERVICE_ROLE_KEY: "service-role-fake-de-teste",
-    OWNER_EMAIL: EMAIL,
-    OWNER_PASSWORD_HASH: `pbkdf2$210000$${paraB64(salt)}$${paraB64(new Uint8Array(bits))}`,
-    SESSION_SECRET: "segredo-de-sessao-de-teste-0123456789abcdef",
-    WHATSAPP_TOKEN: "token-whatsapp-fake",
-    WHATSAPP_PHONE_NUMBER_ID: "1234567890",
-    WHATSAPP_VERIFY_TOKEN: VERIFY_TOKEN,
-    WHATSAPP_APP_SECRET: "app-secret-fake",
-  };
-});
+const env = {
+  SUPABASE_URL: "https://projeto-teste.supabase.co",
+  SUPABASE_SERVICE_ROLE_KEY: "service-role-fake-de-teste",
+  SUPABASE_PUBLISHABLE_KEY: "sb_publishable_teste",
+  OWNER_EMAIL: EMAIL,
+  WHATSAPP_TOKEN: "token-whatsapp-fake",
+  WHATSAPP_PHONE_NUMBER_ID: "1234567890",
+  WHATSAPP_VERIFY_TOKEN: VERIFY_TOKEN,
+  WHATSAPP_APP_SECRET: "app-secret-fake",
+};
 
 /** Chama o handler como o Cloudflare Pages chamaria. */
 async function chamar(caminho, { metodo = "GET", corpo, cookie } = {}) {
@@ -170,7 +190,7 @@ suite("proteção de rotas", () => {
   });
 
   test("cookie de sessão inventado também responde 401", async () => {
-    const r = await chamar("/api/dashboard", { cookie: "galc_sessao=token.inventado" });
+    const r = await chamar("/api/dashboard", { cookie: "galc_access=token.inventado" });
     expect(r.status).toBe(401);
   });
 });
@@ -183,14 +203,16 @@ suite("login do dono", () => {
       corpo: { email: EMAIL, senha: "senha-errada-456", password: "senha-errada-456" },
     });
     expect(r.status).toBe(401);
-    expect(cookieDaResposta(r).setCookie).not.toContain("galc_sessao=");
+    expect(cookieDaResposta(r).setCookie).not.toContain("galc_access=");
+    expect(cookieDaResposta(r).setCookie).not.toContain("galc_refresh=");
   });
 
-  test("login certo responde 200 com cookie de sessão HttpOnly", async () => {
+  test("login certo responde 200 com cookies galc_access/galc_refresh HttpOnly", async () => {
     const r = await loginCerto();
     expect(r.status).toBe(200);
     const { setCookie, cookie } = cookieDaResposta(r);
-    expect(cookie).toContain("=");
+    expect(cookie).toContain("galc_access=");
+    expect(setCookie).toContain("galc_refresh=");
     expect(setCookie.toLowerCase()).toContain("httponly");
   });
 
@@ -202,6 +224,44 @@ suite("login do dono", () => {
     expect(r.status).toBe(200);
     const corpo = await r.json().catch(() => null);
     expect(corpo).not.toBeNull();
+  });
+});
+
+suite("recuperação e config pública", () => {
+  test("POST /api/auth/recuperar responde genérico para dono e para estranho", async () => {
+    for (const email of [EMAIL, "ninguem@teste.dev", "não-é-email"]) {
+      const r = await chamar("/api/auth/recuperar", { metodo: "POST", corpo: { email } });
+      expect(r.status).toBe(200);
+      const corpo = await r.json();
+      expect(corpo.ok).toBe(true);
+      expect(corpo.mensagem).toContain("Se o e-mail estiver cadastrado");
+    }
+  });
+
+  test("GET /api/auth/config expõe só URL + chave pública", async () => {
+    const r = await chamar("/api/auth/config");
+    expect(r.status).toBe(200);
+    const corpo = await r.json();
+    expect(corpo).toEqual({
+      supabaseUrl: "https://projeto-teste.supabase.co",
+      publishableKey: "sb_publishable_teste",
+    });
+  });
+
+  test("access expirado com refresh válido renova os cookies na resposta", async () => {
+    const r = await chamar("/api/dashboard", {
+      cookie: "galc_access=access-expirado; galc_refresh=refresh-dono",
+    });
+    expect(r.status).toBe(200);
+    expect(r.headers.get("set-cookie") ?? "").toContain("galc_access=access-dono");
+  });
+
+  test("logout limpa os cookies mesmo sem sessão", async () => {
+    const r = await chamar("/api/auth/logout", { metodo: "POST", corpo: {} });
+    expect(r.status).toBe(200);
+    const setCookie = r.headers.get("set-cookie") ?? "";
+    expect(setCookie).toContain("galc_access=;");
+    expect(setCookie).toContain("galc_refresh=;");
   });
 });
 

@@ -14,8 +14,9 @@ testar, como publicar e como recuperar se algo der errado.
 - **Uso:** acompanhar a venda de sites da Galc Sites do primeiro contato até
   o fechamento (pipeline em etapas), com tarefas, histórico e automações
   simples (ex.: lead novo → criar tarefa de ligação).
-- **Acesso:** um único usuário (o dono), login por e-mail + senha. Não existe
-  tela de cadastro: quem não tem a senha não entra.
+- **Acesso:** um único usuário (o dono), login por e-mail + senha via
+  **Supabase Auth**. Não existe tela de cadastro (cadastro público desligado
+  no Supabase): quem não é o dono não entra, mesmo com conta criada.
 - **Onde roda:** Cloudflare Pages (site + API) e Supabase (banco Postgres),
   ambos em plano gratuito na largada.
 
@@ -59,14 +60,14 @@ Ideias que mandam no desenho:
 |---|---|
 | `index.html`, `css/`, `js/` | Frontend (telas em `js/views/`: dashboard, leads, empresas, pipeline...) |
 | `functions/api/[[path]].js` | Todas as rotas `/api/...` (login, CRUD, dashboard, webhook) |
-| `functions/_lib/auth.js` | Senha (PBKDF2) e sessão (cookie HMAC) |
+| `functions/_lib/auth.js` | Login via Supabase Auth (proxy no backend, tokens em cookies HttpOnly) |
+| `redefinir-senha.html`, `js/redefinir.js` | Página do link de recuperação de senha |
 | `functions/_lib/supabase.js` | Cliente PostgREST mínimo (fetch injetável, testável) |
 | `functions/_lib/whatsapp.js` | Janela 24h, assinatura do webhook, envio oficial |
 | `functions/_lib/automacoes.js` | Motor de regras (gatilho → condições → ações) |
 | `functions/_lib/csv.js` | Exportar/importar CSV (aspas, vírgula, quebra de linha) |
 | `supabase/migrations/` | Schema do banco (migration já aplicada, ver §6) |
 | `tests/` | Testes automatizados (`bun:test`, sem rede real) |
-| `scripts/gerar-credenciais.mjs` | Gera hash da senha + segredos (ver §5) |
 | `docs/whatsapp-meta.md` | Passo a passo para ligar o WhatsApp na Meta |
 | `docs/automacoes.md` | Como funcionam as regras de automação |
 
@@ -79,10 +80,11 @@ Pré-requisito: [Bun](https://bun.sh) instalado. Não precisa de Node nem de
 bun test tests/        # ou: bun run test
 ```
 
-O que a suíte cobre (40 testes):
+O que a suíte cobre:
 
-- `tests/auth.test.js` — senha certa/errada (hash PBKDF2 gerado no teste),
-  sessão válida, expirada, adulterada e com segredo errado.
+- `tests/auth.test.js` — proxy do Supabase Auth com fetch mockado: login
+  certo/errado, guarda de rota (dono, não-dono, refresh renovando cookies,
+  sem cookies), cookies HttpOnly e recuperação sem vazar existência.
 - `tests/csv.test.js` — aspas, vírgula e quebra de linha dentro de campo,
   cabeçalho e round-trip gerar → ler.
 - `tests/whatsapp.test.js` — janela de 24h (23h dentro, 25h fora, sem data
@@ -157,34 +159,40 @@ cadastrada só vale no **próximo deploy** — depois de cadastrar, redeploye
 |---|---|---|
 | `SUPABASE_URL` | Endereço do projeto Supabase (não é segredo; já está no `wrangler.toml`) | Supabase → projeto `galc-crm` → Settings → API → Project URL |
 | `SUPABASE_SERVICE_ROLE_KEY` | **Segredo máximo.** Chave que ignora o RLS e lê/escreve o banco inteiro | Supabase → Settings → API Keys → **Secret keys** → `default` (`sb_secret_...`; a Publishable NÃO serve). O backend aceita também a legada `service_role`. Só no servidor; **nunca** no frontend, no Git ou em print |
-| `OWNER_EMAIL` | E-mail de login do dono (único usuário) | Você define |
-| `OWNER_PASSWORD_HASH` | Hash da senha do dono: `pbkdf2$iteracoes$saltB64$hashB64` | `bun scripts/gerar-credenciais.mjs` (abaixo) |
-| `SESSION_SECRET` | Assina o cookie de sessão (HMAC). Trocar derruba as sessões abertas | Mesmo script (32 bytes aleatórios em hex) |
+| `SUPABASE_PUBLISHABLE_KEY` | Chave **pública** do Supabase (`sb_publishable_...`), usada pelo backend para falar com o Auth e exposta em `/api/auth/config` para a página de redefinir senha. Não é segredo (o banco está com RLS travado) | Supabase → Settings → API Keys → **Publishable key**. Na Cloudflare, tipo **Text** |
+| `OWNER_EMAIL` | E-mail de login do dono (único usuário; só ele passa da guarda de rota) | Você define (o mesmo do usuário criado no Supabase Auth, abaixo) |
 | `WHATSAPP_TOKEN` | Token permanente do app Meta (System User) | `docs/whatsapp-meta.md` |
 | `WHATSAPP_PHONE_NUMBER_ID` | ID do número na Meta (só dígitos) | `docs/whatsapp-meta.md` |
-| `WHATSAPP_VERIFY_TOKEN` | Senha que você inventa p/ validar o webhook (mesmo valor aqui e na Meta) | O script sugere um aleatório |
+| `WHATSAPP_VERIFY_TOKEN` | Senha que você inventa p/ validar o webhook (mesmo valor aqui e na Meta) | Você inventa uma string aleatória longa |
 | `WHATSAPP_APP_SECRET` | App Secret da Meta; valida a assinatura de cada webhook | `docs/whatsapp-meta.md` |
 
 O arquivo `.env.example` lista todas, comentadas e sem valores reais.
 
-### Gerar o hash da senha e os segredos
+### Login: Supabase Auth (criar o usuário e fechar o cadastro)
 
-```bash
-bun scripts/gerar-credenciais.mjs
-# ou: bun run hash
-```
+O login é do **Supabase Auth**, com o backend fazendo proxy: o navegador
+nunca vê token no JavaScript; os tokens ficam em cookies `HttpOnly`
+(`galc_access`, até 1h, e `galc_refresh`, 30 dias, renovado sozinho).
+Configuração única, no painel do Supabase (projeto `galc-crm`):
 
-O script pede a senha com **prompt oculto** (não aparece na tela), confirma
-a digitação, **autoconfere o hash gerado contra a senha** (pelo mesmo
-caminho do backend) e imprime `OWNER_PASSWORD_HASH` (PBKDF2-SHA256, 210 mil
-iterações, salt de 16 bytes; o valor tem 83 caracteres e termina com `=` —
-copie ele inteiro), um `SESSION_SECRET` novo e uma sugestão de
-`WHATSAPP_VERIFY_TOKEN`, com as instruções de onde colar. **Ele não grava
-nada em arquivo** — a senha em si nunca é salva, só o hash. Ao trocar
-qualquer segredo no painel, é preciso um redeploy para ele valer.
+1. **Criar o usuário do dono:** Authentication → Users → **Add user** →
+   e-mail (o mesmo do `OWNER_EMAIL`) + senha, marcando **Auto Confirm User**.
+2. **Desligar o cadastro público:** Authentication → Providers → Email →
+   **"Allow new users to sign up" OFF**. Sem isso, qualquer pessoa criaria
+   conta — ela ainda não entraria (a guarda só aceita o `OWNER_EMAIL`),
+   mas não há motivo para deixar a porta aberta.
+3. **URLs de recuperação:** Authentication → URL Configuration →
+   **Site URL** `https://galccrm.pages.dev` e, em **Redirect URLs**,
+   `https://galccrm.pages.dev/redefinir-senha.html` (é para lá que o
+   e-mail de "esqueci minha senha" leva).
+4. Na Cloudflare, cadastrar `SUPABASE_PUBLISHABLE_KEY` (tipo **Text**) e
+   redeployar. As variáveis antigas `OWNER_PASSWORD_HASH` e
+   `SESSION_SECRET` não são mais usadas e **podem ser apagadas** do painel.
 
-Guarde a senha num gerenciador de senhas: não existe "esqueci minha senha".
-Perdeu? Rode o script de novo e troque o `OWNER_PASSWORD_HASH` no painel.
+Esqueceu a senha? Na tela de login, **"Esqueci minha senha"** manda o
+e-mail de recuperação do Supabase (a resposta é sempre genérica, sem
+confirmar se o e-mail existe). Trocar a senha também dá pelo painel:
+Authentication → Users → usuário → reset/update password.
 
 ## 6. Banco de dados (Supabase)
 
@@ -249,23 +257,27 @@ banco). Como lidar:
 
 ## 9. Segurança (como está montado)
 
-- **Um usuário só**, sem cadastro público; a senha nunca existe em texto —
-  só o hash PBKDF2-SHA256 (210 mil iterações) nas variáveis da Cloudflare.
-- **Sessão** em cookie `galc_sessao` assinado com HMAC (`SESSION_SECRET`),
-  `HttpOnly` (JavaScript da página não lê o cookie).
+- **Um usuário só**, sem cadastro público (desligado no Supabase Auth); a
+  senha fica só no Supabase, e a guarda de rota só aceita o `OWNER_EMAIL`.
+- **Sessão** do Supabase Auth em cookies `galc_access`/`galc_refresh`
+  `HttpOnly` + `Secure` + `SameSite=Lax` (JavaScript da página não lê os
+  tokens); o backend valida o access no Supabase a cada requisição e
+  renova pelo refresh quando expira.
 - **Rate-limit de login:** mais de 5 falhas em 15 minutos para o mesmo
   e-mail + IP → HTTP 429 por um tempo.
 - **RLS travado** em todas as tabelas, sem policy pública: com a chave
-  pública (`anon`) não se lê nada. A `service_role` só vive no servidor.
+  pública (`sb_publishable_...`) não se lê nada do banco. A chave secreta
+  (`sb_secret_...`) só vive no servidor.
 - **Webhook** só processa o que tiver assinatura HMAC válida da Meta;
   verificação inicial exige o `WHATSAPP_VERIFY_TOKEN`.
 - **Segredos fora do código:** nada de chave no Git, no frontend ou neste
   README. `.env*` e `.dev.vars` estão no `.gitignore`.
 
-Se suspeitar que a `service_role` vazou: Supabase → Settings → API →
+Se suspeitar que a chave secreta vazou: Supabase → Settings → API Keys →
 regenerar a chave, atualizar a variável na Cloudflare e redeployar. Se
-vazar a senha do dono: gerar hash novo (§5) e trocar o `SESSION_SECRET`
-para derrubar sessões abertas.
+vazar a senha do dono: troque a senha no Supabase (Authentication → Users)
+ou pelo "Esqueci minha senha"; sessões antigas podem ser revogadas no
+painel do usuário.
 
 ## 10. Limitações honestas
 
@@ -281,5 +293,6 @@ para derrubar sessões abertas.
   ações fixas), não um construtor visual nem IA decidindo sozinha.
 - **Sem tempo real:** a caixa de entrada atualiza ao recarregar/consultar;
   não há push instantâneo de mensagem nova.
-- **Recuperação de senha não existe** por desenho (sem e-mail de reset):
-  perdeu a senha, gera hash novo e troca no painel.
+- **Recuperação de senha depende do e-mail do Supabase** (plano Free tem
+  limite baixo de envios e o remetente é o padrão do Supabase); se o
+  e-mail não chegar, a troca pelo painel (Authentication → Users) resolve.

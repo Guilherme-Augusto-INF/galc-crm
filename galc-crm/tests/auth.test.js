@@ -1,216 +1,256 @@
-// auth.test.js — senha do dono (PBKDF2) e cookie de sessão (HMAC)
-// Módulo: functions/_lib/auth.js { verificarSenha, criarSessao, verificarSessao }
-//
-// Assinaturas ASSUMIDAS (primárias):
-//   verificarSenha(senha, hashArmazenado)      -> Promise<boolean>
-//   criarSessao(email, sessionSecret)          -> Promise<string> (token)
-//   verificarSessao(token, sessionSecret)      -> Promise<object|null|boolean>
-// Hash: 'pbkdf2$iteracoes$saltB64$hashB64' (PBKDF2-SHA256).
-// Se a assinatura real divergir, os adaptadores abaixo tentam as variantes
-// mais prováveis e o teste continua valendo pelo comportamento; a divergência
-// deve ser reportada ao coordenador (não editar o arquivo alheio).
-import { describe, test, expect, beforeAll } from "bun:test";
+// auth.test.js — functions/_lib/auth.js (proxy do Supabase Auth).
+// Fetch sempre mockado: nenhuma rede real. Cobre login por senha, usuário
+// do token, guarda de rota (dono / não-dono / refresh / sem cookies),
+// cookies HttpOnly e recuperação sem vazar existência do e-mail.
+import { describe, test, expect } from 'bun:test';
+import {
+  entrarComSenha,
+  renovarSessao,
+  usuarioDoToken,
+  sair,
+  pedirRecuperacao,
+  autenticar,
+  lerCookies,
+  montarCookiesSessao,
+  limparCookiesSessao,
+} from '../functions/_lib/auth.js';
 
-let mod = null;
-try {
-  mod = await import("../functions/_lib/auth.js");
-} catch (e) {
-  if (!/cannot find module|module not found/i.test(String(e?.message))) throw e;
-  console.warn("[skip] functions/_lib/auth.js ainda não existe");
-}
-const suite = mod ? describe : describe.skip;
+const EMAIL = 'dono@galc.test';
+const env = {
+  SUPABASE_URL: 'https://projeto-teste.supabase.co/',
+  SUPABASE_PUBLISHABLE_KEY: 'sb_publishable_teste',
+  OWNER_EMAIL: EMAIL,
+};
 
-const EMAIL = "dono@galc.test";
-const SENHA = "frase-senha-de-teste-123";
-const SECRET = "segredo-de-sessao-de-teste-0123456789abcdef";
-const enc = new TextEncoder();
+const SESSAO_DONO = {
+  access_token: 'access-dono',
+  refresh_token: 'refresh-dono',
+  expires_in: 3600,
+  user: { email: EMAIL },
+};
 
-function paraB64(bytes) {
-  let bin = "";
-  for (const b of bytes) bin += String.fromCharCode(b);
-  return btoa(bin);
-}
-function paraB64Url(bytes) {
-  return paraB64(bytes).replaceAll("+", "-").replaceAll("/", "_").replaceAll("=", "");
-}
-function deB64Url(texto) {
-  const b64 = texto.replaceAll("-", "+").replaceAll("_", "/");
-  const bin = atob(b64 + "=".repeat((4 - (b64.length % 4)) % 4));
-  return Uint8Array.from(bin, (c) => c.charCodeAt(0));
+function jsonResposta(corpo, status = 200) {
+  return new Response(JSON.stringify(corpo), {
+    status,
+    headers: { 'content-type': 'application/json' },
+  });
 }
 
-/** Gera um hash no formato documentado, igual ao scripts/gerar-credenciais.mjs. */
-async function gerarHash(senha, iteracoes = 210000) {
-  const salt = crypto.getRandomValues(new Uint8Array(16));
-  const chave = await crypto.subtle.importKey("raw", enc.encode(senha), "PBKDF2", false, ["deriveBits"]);
-  const bits = await crypto.subtle.deriveBits(
-    { name: "PBKDF2", hash: "SHA-256", salt, iterations: iteracoes },
-    chave,
-    256,
-  );
-  return `pbkdf2$${iteracoes}$${paraB64(salt)}$${paraB64(new Uint8Array(bits))}`;
+// Mock de fetch que registra as chamadas e responde pela rota do Auth.
+function fetchMock(rotas) {
+  const chamadas = [];
+  const fn = async (url, opcoes = {}) => {
+    const u = new URL(String(url));
+    chamadas.push({
+      url: u,
+      metodo: opcoes.method ?? 'GET',
+      headers: opcoes.headers ?? {},
+      corpo: opcoes.body ? JSON.parse(opcoes.body) : null,
+    });
+    for (const [padrao, responder] of Object.entries(rotas)) {
+      if (u.pathname + u.search === padrao || u.pathname === padrao) {
+        return typeof responder === 'function' ? responder(u, opcoes) : responder;
+      }
+    }
+    return jsonResposta({ erro: 'rota não mockada' }, 404);
+  };
+  fn.chamadas = chamadas;
+  return fn;
 }
 
-let HASH;
-beforeAll(async () => {
-  HASH = await gerarHash(SENHA);
-});
-
-// --- Adaptadores de assinatura -------------------------------------------
-
-async function verificarSenhaAdaptado(senha, hash) {
-  try {
-    const r = await mod.verificarSenha(senha, hash);
-    if (typeof r === "boolean") return r;
-  } catch { /* tenta a ordem inversa */ }
-  return await mod.verificarSenha(hash, senha);
+function pedidoComCookies(cookie) {
+  return new Request('https://crm.test/api/dashboard', {
+    headers: cookie ? { cookie } : {},
+  });
 }
 
-function extrairToken(resultado) {
-  if (typeof resultado === "string" && resultado.length > 0) {
-    // Pode vir como cookie completo: "nome=valor; Path=/; HttpOnly"
-    const m = resultado.match(/^[\w-]+=([^;]+)/);
-    return resultado.includes(";") && m ? m[1] : resultado;
-  }
-  if (resultado && typeof resultado === "object") {
-    return extrairToken(resultado.token ?? resultado.cookie ?? resultado.valor ?? resultado.sessao ?? "");
-  }
-  return "";
-}
-
-const envFake = { OWNER_EMAIL: EMAIL, SESSION_SECRET: SECRET };
-const tentativasCriar = () => [
-  [EMAIL, SECRET],
-  [{ email: EMAIL }, SECRET],
-  [SECRET, EMAIL],
-  [envFake],
-  [{ email: EMAIL, secret: SECRET }],
-  [{ email: EMAIL, SESSION_SECRET: SECRET }],
-];
-
-async function criarToken() {
-  for (const args of tentativasCriar()) {
-    try {
-      const token = extrairToken(await mod.criarSessao(...args));
-      if (token && (await sessaoValida(token))) return token;
-    } catch { /* próxima variante */ }
-  }
-  throw new Error(
-    "criarSessao: nenhuma variante de assinatura produziu token aceito por verificarSessao " +
-      "(tentado: (email,secret), ({email},secret), (secret,email), (env), ({email,secret}))",
-  );
-}
-
-function resultadoValido(r) {
-  return r === true || (r !== null && typeof r === "object");
-}
-
-async function sessaoValida(token, secret = SECRET) {
-  const tentativas = [
-    [token, secret],
-    [{ token }, secret],
-    [`sessao=${token}`, secret],
-    [new Request("https://crm.test/api/dashboard", { headers: { cookie: `sessao=${token}` } }), secret],
-    [{ OWNER_EMAIL: EMAIL, SESSION_SECRET: secret }, token],
-  ];
-  for (const args of tentativas) {
-    try {
-      if (resultadoValido(await mod.verificarSessao(...args))) return true;
-    } catch { /* próxima variante */ }
-  }
-  return false;
-}
-
-// --- Testes ----------------------------------------------------------------
-
-suite("verificarSenha (PBKDF2)", () => {
-  test("hash gerado está no formato documentado", () => {
-    expect(HASH).toMatch(/^pbkdf2\$210000\$[A-Za-z0-9+/]+={0,2}\$[A-Za-z0-9+/]+={0,2}$/);
+describe('entrarComSenha', () => {
+  test('sucesso devolve a sessão e chama o grant password com apikey pública', async () => {
+    const fetchFn = fetchMock({ '/auth/v1/token?grant_type=password': jsonResposta(SESSAO_DONO) });
+    const sessao = await entrarComSenha(env, EMAIL, 'senha-certa-123', fetchFn);
+    expect(sessao.access_token).toBe('access-dono');
+    expect(fetchFn.chamadas).toHaveLength(1);
+    const chamada = fetchFn.chamadas[0];
+    expect(chamada.url.origin).toBe('https://projeto-teste.supabase.co');
+    expect(chamada.headers.apikey).toBe('sb_publishable_teste');
+    expect(chamada.corpo).toEqual({ email: EMAIL, password: 'senha-certa-123' });
   });
 
-  test("senha certa é aceita", async () => {
-    expect(await verificarSenhaAdaptado(SENHA, HASH)).toBe(true);
+  test('senha errada (400) devolve null, sem lançar', async () => {
+    const fetchFn = fetchMock({
+      '/auth/v1/token?grant_type=password': jsonResposta({ error: 'invalid_grant' }, 400),
+    });
+    expect(await entrarComSenha(env, EMAIL, 'errada', fetchFn)).toBeNull();
   });
 
-  test("senha errada é recusada", async () => {
-    expect(await verificarSenhaAdaptado("senha-errada-456", HASH)).toBe(false);
-    expect(await verificarSenhaAdaptado("", HASH)).toBe(false);
+  test('erro de rede lança 502 auth_indisponivel', async () => {
+    const fetchFn = async () => { throw new Error('rede caiu'); };
+    await expect(entrarComSenha(env, EMAIL, 'x', fetchFn)).rejects.toMatchObject({
+      status: 502,
+      codigo: 'auth_indisponivel',
+    });
   });
 
-  test("hash malformado é recusado sem explodir", async () => {
-    expect(await verificarSenhaAdaptado(SENHA, "lixo")).toBe(false);
-    expect(await verificarSenhaAdaptado(SENHA, "")).toBe(false);
+  test('5xx do Auth lança 502 auth_indisponivel', async () => {
+    const fetchFn = fetchMock({ '/auth/v1/token?grant_type=password': jsonResposta({}, 503) });
+    await expect(entrarComSenha(env, EMAIL, 'x', fetchFn)).rejects.toMatchObject({ status: 502 });
   });
 });
 
-suite("sessão (cookie HMAC)", () => {
-  test("sessão criada é aceita na verificação", async () => {
-    const token = await criarToken();
-    expect(token.length).toBeGreaterThan(10);
-    expect(await sessaoValida(token)).toBe(true);
+describe('renovarSessao', () => {
+  test('refresh válido devolve sessão nova', async () => {
+    const fetchFn = fetchMock({ '/auth/v1/token?grant_type=refresh_token': jsonResposta(SESSAO_DONO) });
+    const sessao = await renovarSessao(env, 'refresh-dono', fetchFn);
+    expect(sessao.refresh_token).toBe('refresh-dono');
+    expect(fetchFn.chamadas[0].corpo).toEqual({ refresh_token: 'refresh-dono' });
   });
 
-  test("token adulterado é recusado", async () => {
-    const token = await criarToken();
-    const meio = Math.floor(token.length / 2);
-    const adulterado =
-      token.slice(0, meio) + (token[meio] === "A" ? "B" : "A") + token.slice(meio + 1);
-    expect(adulterado).not.toBe(token);
-    expect(await sessaoValida(adulterado)).toBe(false);
+  test('refresh inválido (401) devolve null', async () => {
+    const fetchFn = fetchMock({ '/auth/v1/token?grant_type=refresh_token': jsonResposta({}, 401) });
+    expect(await renovarSessao(env, 'refresh-morto', fetchFn)).toBeNull();
+  });
+});
+
+describe('usuarioDoToken', () => {
+  test('200 devolve o usuário, com Bearer no header', async () => {
+    const fetchFn = fetchMock({ '/auth/v1/user': jsonResposta({ email: EMAIL }) });
+    const usuario = await usuarioDoToken(env, 'access-dono', fetchFn);
+    expect(usuario.email).toBe(EMAIL);
+    expect(fetchFn.chamadas[0].headers.Authorization).toBe('Bearer access-dono');
+    expect(fetchFn.chamadas[0].headers.apikey).toBe('sb_publishable_teste');
   });
 
-  test("token assinado com outro segredo é recusado", async () => {
-    const token = await criarToken();
-    expect(await sessaoValida(token, "outro-segredo-completamente-diferente")).toBe(false);
+  test('401 devolve null', async () => {
+    const fetchFn = fetchMock({ '/auth/v1/user': jsonResposta({}, 401) });
+    expect(await usuarioDoToken(env, 'access-expirado', fetchFn)).toBeNull();
   });
+});
 
-  test("sessão expirada é recusada", async () => {
-    // Estratégia 1: pedir expiração no passado pela própria API pública.
-    const passado = Math.floor(Date.now() / 1000) - 3600;
-    const tentativasExpiradas = [
-      [EMAIL, SECRET, -3600],
-      [EMAIL, SECRET, { ttl: -1 }],
-      [EMAIL, SECRET, { ttlSegundos: -1 }],
-      [EMAIL, SECRET, { expiraEm: passado }],
-      [{ email: EMAIL, ttlSegundos: -1 }, SECRET],
-      [{ email: EMAIL, exp: passado }, SECRET],
-    ];
-    for (const args of tentativasExpiradas) {
-      try {
-        const token = extrairToken(await mod.criarSessao(...args));
-        if (token && !(await sessaoValida(token))) return; // expirada recusada ✓
-      } catch { /* próxima variante */ }
+describe('cookies de sessão', () => {
+  test('montar: galc_access com Max-Age do expires_in e galc_refresh de 30 dias, ambos HttpOnly/Secure/SameSite=Lax', () => {
+    const cookies = montarCookiesSessao({ ...SESSAO_DONO, expires_in: 1800 });
+    expect(cookies).toHaveLength(2);
+    expect(cookies[0]).toContain('galc_access=access-dono');
+    expect(cookies[0]).toContain('Max-Age=1800');
+    expect(cookies[1]).toContain('galc_refresh=refresh-dono');
+    expect(cookies[1]).toContain(`Max-Age=${30 * 24 * 60 * 60}`);
+    for (const cookie of cookies) {
+      expect(cookie).toContain('HttpOnly');
+      expect(cookie).toContain('Secure');
+      expect(cookie).toContain('SameSite=Lax');
+      expect(cookie).toContain('Path=/');
     }
+  });
 
-    // Estratégia 2: remontar o payload com exp no passado e re-assinar com
-    // HMAC-SHA256 (formato payloadB64Url.assinaturaB64Url). Só vale se a
-    // remontagem SEM mexer no payload for aceita (prova que a assinatura
-    // confere); aí a recusa da versão expirada é por expiração, não formato.
-    const token = await criarToken();
-    const partes = token.split(".");
-    if (partes.length >= 2) {
-      try {
-        const payload = JSON.parse(new TextDecoder().decode(deB64Url(partes[0])));
-        const assinar = async (payloadObj) => {
-          const corpo = paraB64Url(enc.encode(JSON.stringify(payloadObj)));
-          const chave = await crypto.subtle.importKey(
-            "raw", enc.encode(SECRET), { name: "HMAC", hash: "SHA-256" }, false, ["sign"],
-          );
-          const sig = await crypto.subtle.sign("HMAC", chave, enc.encode(corpo));
-          return `${corpo}.${paraB64Url(new Uint8Array(sig))}`;
-        };
-        if (await sessaoValida(await assinar(payload))) {
-          const expirado = await assinar({ ...payload, exp: passado, iat: passado - 3600 });
-          expect(await sessaoValida(expirado)).toBe(false);
-          return;
-        }
-      } catch { /* cai para o erro abaixo */ }
-    }
+  test('montar: expires_in acima de 1h é limitado ao teto', () => {
+    const [access] = montarCookiesSessao({ ...SESSAO_DONO, expires_in: 999999 });
+    expect(access).toContain('Max-Age=3600');
+  });
 
-    throw new Error(
-      "Não foi possível produzir uma sessão expirada pela API pública de criarSessao " +
-        "(sem parâmetro de TTL/expiração reconhecido e payload não remontável). " +
-        "Divergência a confirmar com o autor de auth.js: como testar expiração?",
+  test('limpar: zera access, refresh e o cookie antigo', () => {
+    const cookies = limparCookiesSessao();
+    expect(cookies).toHaveLength(3);
+    expect(cookies[0]).toContain('galc_access=;');
+    expect(cookies[1]).toContain('galc_refresh=;');
+    expect(cookies[2]).toContain('galc_sessao=;');
+    for (const cookie of cookies) expect(cookie).toContain('Max-Age=0');
+  });
+
+  test('lerCookies extrai access e refresh do header', () => {
+    const pedido = pedidoComCookies('outro=1; galc_access=abc.def; galc_refresh=xyz');
+    expect(lerCookies(pedido)).toEqual({ access: 'abc.def', refresh: 'xyz' });
+    expect(lerCookies(pedidoComCookies(null))).toEqual({ access: null, refresh: null });
+  });
+});
+
+describe('autenticar (guarda de rota)', () => {
+  test('access válido do dono entra sem cookies novos', async () => {
+    const fetchFn = fetchMock({ '/auth/v1/user': jsonResposta({ email: EMAIL }) });
+    const resultado = await autenticar(pedidoComCookies('galc_access=access-dono'), env, fetchFn);
+    expect(resultado).toEqual({ email: EMAIL, cookies: [] });
+  });
+
+  test('access expirado + refresh válido renova e devolve cookies novos', async () => {
+    const fetchFn = fetchMock({
+      '/auth/v1/user': jsonResposta({}, 401),
+      '/auth/v1/token?grant_type=refresh_token': jsonResposta({
+        ...SESSAO_DONO,
+        access_token: 'access-novo',
+        refresh_token: 'refresh-novo',
+      }),
+    });
+    const resultado = await autenticar(
+      pedidoComCookies('galc_access=access-expirado; galc_refresh=refresh-dono'),
+      env,
+      fetchFn,
     );
+    expect(resultado.email).toBe(EMAIL);
+    expect(resultado.cookies[0]).toContain('galc_access=access-novo');
+    expect(resultado.cookies[1]).toContain('galc_refresh=refresh-novo');
+  });
+
+  test('usuário que não é o dono não entra (access válido de outro)', async () => {
+    const fetchFn = fetchMock({ '/auth/v1/user': jsonResposta({ email: 'outra@pessoa.test' }) });
+    const resultado = await autenticar(pedidoComCookies('galc_access=access-outro'), env, fetchFn);
+    expect(resultado).toBeNull();
+  });
+
+  test('refresh de outro usuário é revogado e recusado', async () => {
+    const fetchFn = fetchMock({
+      '/auth/v1/token?grant_type=refresh_token': jsonResposta({
+        access_token: 'access-outro',
+        refresh_token: 'refresh-outro',
+        expires_in: 3600,
+        user: { email: 'outra@pessoa.test' },
+      }),
+      '/auth/v1/logout': jsonResposta({}),
+    });
+    const resultado = await autenticar(pedidoComCookies('galc_refresh=refresh-outro'), env, fetchFn);
+    expect(resultado).toBeNull();
+    expect(fetchFn.chamadas.some((c) => c.url.pathname === '/auth/v1/logout')).toBe(true);
+  });
+
+  test('sem cookies devolve null sem chamar o Auth', async () => {
+    const fetchFn = fetchMock({});
+    expect(await autenticar(pedidoComCookies(null), env, fetchFn)).toBeNull();
+    expect(fetchFn.chamadas).toHaveLength(0);
+  });
+
+  test('dono com caixa diferente no OWNER_EMAIL continua entrando', async () => {
+    const fetchFn = fetchMock({ '/auth/v1/user': jsonResposta({ email: EMAIL }) });
+    const resultado = await autenticar(
+      pedidoComCookies('galc_access=access-dono'),
+      { ...env, OWNER_EMAIL: '  Dono@Galc.Test ' },
+      fetchFn,
+    );
+    expect(resultado.email).toBe(EMAIL);
+  });
+});
+
+describe('sair e pedirRecuperacao', () => {
+  test('sair chama o logout com Bearer e nunca lança, mesmo com rede fora', async () => {
+    const fetchFn = fetchMock({ '/auth/v1/logout': jsonResposta({}) });
+    await sair(env, 'access-dono', fetchFn);
+    expect(fetchFn.chamadas[0].headers.Authorization).toBe('Bearer access-dono');
+    await sair(env, 'access-dono', async () => { throw new Error('rede caiu'); });
+    await sair(env, null, fetchFn); // sem token: nem chama
+    expect(fetchFn.chamadas).toHaveLength(1);
+  });
+
+  test('pedirRecuperacao manda redirect_to codificado', async () => {
+    const fetchFn = fetchMock({ '/auth/v1/recover': jsonResposta({}) });
+    const ok = await pedirRecuperacao(env, EMAIL, 'https://crm.test/redefinir-senha.html', fetchFn);
+    expect(ok).toBe(true);
+    expect(fetchFn.chamadas[0].url.searchParams.get('redirect_to')).toBe(
+      'https://crm.test/redefinir-senha.html',
+    );
+    expect(fetchFn.chamadas[0].corpo).toEqual({ email: EMAIL });
+  });
+
+  test('pedirRecuperacao não vaza: 4xx (usuário inexistente) é ok silencioso', async () => {
+    const fetchFn = fetchMock({ '/auth/v1/recover': jsonResposta({ msg: 'user not found' }, 422) });
+    expect(
+      await pedirRecuperacao(env, 'ninguem@teste.dev', 'https://crm.test/redefinir-senha.html', fetchFn),
+    ).toBe(true);
   });
 });
