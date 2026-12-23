@@ -175,10 +175,13 @@ bun scripts/gerar-credenciais.mjs
 ```
 
 O script pede a senha com **prompt oculto** (não aparece na tela), confirma
-a digitação e imprime `OWNER_PASSWORD_HASH` (PBKDF2-SHA256, 210 mil
-iterações, salt de 16 bytes), um `SESSION_SECRET` novo e uma sugestão de
+a digitação, **autoconfere o hash gerado contra a senha** (pelo mesmo
+caminho do backend) e imprime `OWNER_PASSWORD_HASH` (PBKDF2-SHA256, 210 mil
+iterações, salt de 16 bytes; o valor tem 83 caracteres e termina com `=` —
+copie ele inteiro), um `SESSION_SECRET` novo e uma sugestão de
 `WHATSAPP_VERIFY_TOKEN`, com as instruções de onde colar. **Ele não grava
-nada em arquivo** — a senha em si nunca é salva, só o hash.
+nada em arquivo** — a senha em si nunca é salva, só o hash. Ao trocar
+qualquer segredo no painel, é preciso um redeploy para ele valer.
 
 Guarde a senha num gerenciador de senhas: não existe "esqueci minha senha".
 Perdeu? Rode o script de novo e troque o `OWNER_PASSWORD_HASH` no painel.
