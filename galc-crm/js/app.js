@@ -253,6 +253,7 @@ function renderBootError(err) {
 async function boot() {
   try {
     user = await api.get('/api/auth/me');
+    if (!user?.email) throw Object.assign(new Error('Sessão não confirmada pelo servidor.'), { status: 401 });
     if (!location.hash) setHashSilent('#/dashboard');
     renderShell();
   } catch (err) {

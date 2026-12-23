@@ -33,7 +33,16 @@ async function request(method, path, body) {
   const text = await res.text();
   let data = null;
   if (text) {
-    try { data = JSON.parse(text); } catch { data = { mensagem: text }; }
+    try { data = JSON.parse(text); } catch { data = null; }
+  }
+  // Resposta não-JSON (ex.: HTML do fallback estático quando o backend
+  // /api não foi publicado) NUNCA é sucesso — sem isto, o boot tratava o
+  // HTML como "usuário logado" e abria o dashboard vazio sem sessão.
+  if (data === null || typeof data !== 'object') {
+    throw new ApiError(503, {
+      erro: 'backend_indisponivel',
+      mensagem: 'O backend do Galc CRM (/api) não respondeu. Verifique se o deploy incluiu o _worker.js e tente de novo.',
+    });
   }
   if (!res.ok) {
     if (res.status === 401 && onUnauthorized && !path.includes('/auth/')) onUnauthorized();

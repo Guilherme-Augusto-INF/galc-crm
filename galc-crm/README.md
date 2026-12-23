@@ -129,9 +129,17 @@ Duas formas de publicar; a primeira é a recomendada para o dia a dia.
 
 ### Forma B — upload manual (zip)
 
+> ⚠️ O upload manual (arrastar o zip no painel) **não compila a pasta
+> `functions/`** — é limitação da Cloudflare. Por isso o backend também vai
+> empacotado num único **`_worker.js`** na raiz do projeto (Pages Advanced
+> Mode), que esse modo de upload aceita. Sem o `_worker.js`, o site abre
+> mas toda rota `/api/*` cai no fallback estático e o login não funciona
+> (foi o que aconteceu no primeiro deploy, em 23/12/2026). Depois de mexer
+> em `functions/`, regenere o bundle com `scripts/build-worker.sh`.
+
 1. Painel Cloudflare → **Workers & Pages → Create → Pages → Upload assets**.
 2. Envie o `.zip` do projeto com os arquivos **na raiz do zip**
-   (`index.html` e `functions/` na primeira camada, sem pasta por cima).
+   (`index.html` e `_worker.js` na primeira camada, sem pasta por cima).
 3. Cadastre as variáveis (§5) e refaça o upload/deploy.
 
 > O `wrangler.toml` já declara `name = "galc-crm"`, saída na raiz e a
