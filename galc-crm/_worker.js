@@ -67,10 +67,12 @@ function criarCliente(env, fetchImpl = fetch) {
   async function requisitar(metodo, caminho, { corpo = undefined, prefer = null } = {}) {
     const headers = {
       apikey: chave,
-      Authorization: `Bearer ${chave}`,
       "Content-Type": "application/json",
       Accept: "application/json"
     };
+    if (!String(chave).startsWith("sb_")) {
+      headers.Authorization = `Bearer ${chave}`;
+    }
     if (prefer)
       headers.Prefer = prefer;
     let resposta;

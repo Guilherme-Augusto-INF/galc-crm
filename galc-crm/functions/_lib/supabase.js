@@ -1,7 +1,9 @@
 // Cliente PostgREST mínimo para o Supabase, feito para Cloudflare Pages Functions.
 //
 // - Usa fetch injetável (testável sem rede): criarCliente(env, fetchImpl).
-// - Autentica com SUPABASE_SERVICE_ROLE_KEY (apikey + Authorization Bearer).
+// - Autentica com SUPABASE_SERVICE_ROLE_KEY: chave legada (JWT) vai em
+//   apikey + Authorization Bearer; chave nova sb_secret_ vai SÓ em apikey
+//   (não é JWT; em Bearer o Supabase rejeita com "Invalid JWT").
 //   Essa chave NUNCA pode ir para o frontend; só vive nas envs da Function.
 // - Erros viram ErroSupabase tipado (status HTTP, código do PostgREST, mensagem),
 //   sem vazar a chave nem stack para o cliente final (quem trata decide o que expor).
@@ -95,10 +97,15 @@ export function criarCliente(env, fetchImpl = fetch) {
   async function requisitar(metodo, caminho, { corpo = undefined, prefer = null } = {}) {
     const headers = {
       apikey: chave,
-      Authorization: `Bearer ${chave}`,
       'Content-Type': 'application/json',
       Accept: 'application/json',
     };
+    // Chave nova (sb_secret_/sb_publishable_) não é JWT: só no apikey.
+    // Chave legada service_role (JWT) precisa também do Authorization Bearer,
+    // é dele que o PostgREST tira o papel que ignora o RLS.
+    if (!String(chave).startsWith('sb_')) {
+      headers.Authorization = `Bearer ${chave}`;
+    }
     if (prefer) headers.Prefer = prefer;
 
     let resposta;
