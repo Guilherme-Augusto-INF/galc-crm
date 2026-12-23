@@ -186,8 +186,9 @@ Configuração única, no painel do Supabase (projeto `galc-crm`):
    `https://galccrm.pages.dev/redefinir-senha.html` (é para lá que o
    e-mail de "esqueci minha senha" leva).
 4. Na Cloudflare, cadastrar `SUPABASE_PUBLISHABLE_KEY` (tipo **Text**) e
-   redeployar. As variáveis antigas `OWNER_PASSWORD_HASH` e
-   `SESSION_SECRET` não são mais usadas e **podem ser apagadas** do painel.
+   redeployar (variável cadastrada depois do deploy só vale no próximo).
+   As variáveis antigas `OWNER_PASSWORD_HASH` e `SESSION_SECRET` não são
+   mais usadas e **podem ser apagadas** do painel.
 
 Esqueceu a senha? Na tela de login, **"Esqueci minha senha"** manda o
 e-mail de recuperação do Supabase (a resposta é sempre genérica, sem
